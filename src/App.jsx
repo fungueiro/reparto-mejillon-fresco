@@ -1,7 +1,7 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import * as XLSX from "xlsx";
 import {
-  cargarEstadoRemoto, guardarEstadoRemoto, iniciarSesion, cerrarSesion, cambiarPass,
+  cargarEstadoRemoto, guardarEstadoRemoto, cargarFotosRemoto, guardarFotosRemoto, iniciarSesion, cerrarSesion, cambiarPass,
   listarBarcos, entrarPatron, cambiarPinBarco, contarBarcosSinPin,
 } from "./supabaseClient";
 
@@ -209,6 +209,272 @@ function processAssignment(slots, barcos, cierres, slotId, bolsas, fechaPedido) 
   // pedido registrado con retraso quede delante de los barcos servidos después.
   insertPorTurno(arr, removed, fechaTurno);
   return { newSlots: recalc(arr), newCierres: nc };
+}
+
+/* ── PEDIDO COMO FUNCIONES PURAS ─────────────────────────────
+   Mismo comportamiento que antes tenían "Proponer" y "Confirmar" dentro de
+   TabPedido; separado para poder REPETIR pedidos al corregir el historial. */
+
+// Preparación al proponer un pedido: cierra turnos de "cobrando" sin cupo,
+// adelanta los que saltan turno y rota los bloqueados (cupo ≤ 0, sin acumulado).
+function prepararCola(slots, barcos, cierres, fecha) {
+  let cur = [...slots]; let changed = false;
+  // FIX: un barco "cobrando" que ya no tiene cupo (restante ≤ 0) nunca sale
+  // en candidatos ni lo rota el bucle de bloqueados, y se quedaba anclado en
+  // su puesto. Se cierra su turno como si sirviese 0 bolsas: rota a su sitio
+  // y el exceso/remanente pasa a su siguiente ciclo, igual que un pedido.
+  cur.filter((s) =>
+    s.estado === "cobrando" &&
+    getRestante(s, cierres, barcos) <= 0 &&
+    !isBoatFullyClosed(cierres, s.barcoId, barcos)
+  ).forEach((s) => {
+    cur = processAssignment(cur, barcos, cierres, s.id, 0, fecha).newSlots;
+    changed = true;
+  });
+  // Avanza barcos saltando_turno al frente
+  while (cur.length > 0 && cur[0].estado === "saltando_turno") {
+    cur = rotarFrente(cur, { estado: "en_espera", bolsasEntregadas: 0, ajusteBolsas: 0 }, fecha);
+    changed = true;
+  }
+  // FIX: avanza barcos bloqueados (cupo ≤ 0, sin acumulado, no cobrando) al final
+  let safety = 0;
+  while (cur.length > 0 && safety < 20) {
+    const front = cur[0];
+    const restante = getRestante(front, cierres, barcos);
+    const acum     = acumuladoPendiente(front.barcoId, cierres);
+    const esCerradoTotal = isBoatFullyClosed(cierres, front.barcoId, barcos);
+    if (restante <= 0 && acum <= 0 && front.estado !== "cobrando" && !esCerradoTotal) {
+      // Perdona deuda y rota al lugar que le toca por fecha
+      cur = rotarFrente(cur, { bolsasEntregadas: 0, ajusteBolsas: Math.max(0, front.ajusteBolsas), estado: "en_espera" }, fecha);
+      changed = true;
+      safety++;
+    } else break;
+  }
+  return { slots: cur, changed };
+}
+
+// Confirmación de un pedido. asigs = [{ slotId, barcoId, barcoNombre, resultado, bolsas }].
+// Devuelve el estado nuevo (slots, cierres, rechazos) y las líneas del historial.
+function aplicarPedidoFresco(estado, asigs, { barcos, calidadId, fecha }) {
+  const slots = estado.slots, rechazos = estado.rechazos || {};
+  let ns = [...slots]; let nc = [...estado.cierres];
+  let nuevosRechazos = { ...rechazos };
+  const lineas = [];
+
+  // Guardar qué slots estaban cobrando ANTES de procesar este pedido
+  const cobrandoAntes = new Set(slots.filter((s) => s.estado === "cobrando").map((s) => s.id));
+
+  asigs.forEach((asig) => {
+    const key = `${calidadId}:${asig.barcoId}`;
+    if (asig.resultado === "aceptado") {
+      const b = parseInt(asig.bolsas) || 0;
+      if (b > 0) {
+        lineas.push({ barcoNombre: asig.barcoNombre, bolsas: b, barcoId: asig.barcoId, slotId: asig.slotId });
+        const r = processAssignment(ns, barcos, nc, asig.slotId, b, fecha);
+        ns = r.newSlots; nc = r.newCierres;
+        nuevosRechazos[key] = 0;
+      }
+    } else if (asig.resultado === "rechazado") {
+      const acumPend = acumuladoPendiente(asig.barcoId, nc);
+      if (acumPend > 0) {
+        const cuenta = (nuevosRechazos[key] || 0) + 1;
+        if (cuenta >= 3) {
+          nc = nc.map((c) =>
+            c.barcoId === asig.barcoId && c.fechaFin && c.cupoAcumulado > c.cupoConsumido
+              ? { ...c, cupoConsumido: c.cupoAcumulado, acumuladoBorradoPorRechazo: true }
+              : c
+          );
+          nuevosRechazos[key] = 0;
+          ns = ns.map((s) => {
+            if (s.barcoId !== asig.barcoId) return s;
+            const cupoNorm = Math.max(0, s.cupoCiclo + s.ajusteBolsas);
+            const queda    = cupoNorm - s.bolsasEntregadas;
+            if (queda <= 0 || s.estado === "cobrando") {
+              return { ...s, bolsasEntregadas: 0, ajusteBolsas: Math.max(0, s.ajusteBolsas), estado: "en_espera" };
+            }
+            return s;
+          });
+          const afectados   = ns.filter((s) => s.barcoId === asig.barcoId && s.estado === "en_espera" && s.bolsasEntregadas === 0);
+          const noAfectados = ns.filter((s) => !(s.barcoId === asig.barcoId && afectados.find((a) => a.id === s.id)));
+          ns = [...noAfectados];
+          afectados.forEach((s) => insertPorTurno(ns, { ...s, ultimoTurno: fecha }, fecha));
+          ns = recalc(ns);
+        } else {
+          nuevosRechazos[key] = cuenta;
+        }
+      } else {
+        // NORMA "vuelta atrás" (Opción 2): un barco que saltó al frente para
+        // cobrar (guarda anclaId) y ahora RECHAZA el pedido estando cobrando,
+        // vuelve a colocarse justo detrás de su barco-ancla, conservando el
+        // cupo ya servido este turno (no se resetea bolsasEntregadas).
+        const slotActual = ns.find((s) => s.id === asig.slotId);
+        if (slotActual && slotActual.estado === "cobrando" &&
+            cobrandoAntes.has(asig.slotId) && slotActual.anclaId) {
+          const idxC = ns.findIndex((s) => s.id === asig.slotId);
+          const [cSlot] = ns.splice(idxC, 1);
+          const limpio  = { ...cSlot, estado: "en_espera", anclaId: null };
+          const anclaIdx = ns.findIndex((s) => s.id === cSlot.anclaId);
+          if (anclaIdx >= 0) ns.splice(anclaIdx + 1, 0, limpio);
+          else ns.push(limpio); // fallback: ancla ya no está → al final
+          ns = recalc(ns);
+        }
+      }
+    }
+  });
+
+  // ── POST-PROCESO: si hay barcos que acaban de servir y siguen cobrando,
+  // mover al final del bloque cobrando los que rechazaron estando cobrando.
+  // Así el que sirvió queda siempre por delante del que rechazó.
+  const recienCobrando = new Set(
+    asigs
+      .filter((a) => a.resultado === "aceptado")
+      .map((a) => a.slotId)
+      .filter((id) => ns.find((s) => s.id === id)?.estado === "cobrando")
+  );
+
+  if (recienCobrando.size > 0) {
+    const rechazadosCobrando = asigs.filter(
+      (a) => a.resultado === "rechazado" && cobrandoAntes.has(a.slotId) &&
+             ns.find((s) => s.id === a.slotId)?.estado === "cobrando"
+    );
+    rechazadosCobrando.forEach((asig) => {
+      const idx = ns.findIndex((s) => s.id === asig.slotId);
+      if (idx < 0) return;
+      const [slot] = ns.splice(idx, 1);
+      insertAlFinalDeCobrando(ns, slot);
+    });
+    if (rechazadosCobrando.length > 0) ns = recalc(ns);
+  }
+
+  return { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas };
+}
+
+/* ── CORRECCIÓN DE PEDIDOS: FOTOS Y RECÁLCULO EXACTO ─────────
+   Al proponer un pedido se guarda una foto compacta del estado (lista de la
+   calidad, cierres, rechazos y bateas de cada barco) y, al confirmar, las
+   decisiones. Para corregir un pedido se rehace la lista desde esa foto
+   repitiendo los pedidos posteriores de la misma calidad con sus mismas
+   decisiones, y se conservan los cambios hechos ENTRE pedidos (altas/bajas,
+   bateas, cierres, pedidos de otras calidades). Solo se guardan fotos de los
+   últimos MAX_FOTOS pedidos de cada calidad. */
+const MAX_FOTOS = 30;
+const CAMPOS_SLOT = ["id", "barcoId", "numeroCiclo", "cupoCiclo", "bolsasEntregadas", "ajusteBolsas", "estado", "anclaId", "ultimoTurno"];
+const fotoSlots = (slots) =>
+  [...slots].sort((a, b) => a.posicion - b.posicion).map((s) => CAMPOS_SLOT.map((k) => (s[k] === undefined ? null : s[k])));
+const desdeFotoSlots = (foto) =>
+  foto.map((v, i) => {
+    const s = { posicion: i + 1 };
+    CAMPOS_SLOT.forEach((k, j) => { if (v[j] !== null || k === "anclaId") s[k] = v[j]; });
+    return s;
+  });
+const fotoAsigs = (asigs) => asigs.map((a) => [a.slotId, a.barcoId, a.barcoNombre, a.resultado, String(a.bolsas ?? "")]);
+const desdeFotoAsigs = (f) => f.map(([slotId, barcoId, barcoNombre, resultado, bolsas]) => ({ slotId, barcoId, barcoNombre, resultado, bolsas }));
+const barcosDeFoto = (f) => f.barcos.map(([id, numBateas]) => ({ id, numBateas, activo: true }));
+const fotosDeCalidad = (fotos, calidadId) =>
+  Object.entries(fotos || {}).filter(([, f]) => f.calidadId === calidadId).map(([id, f]) => ({ id, ...f })).sort((a, b) => a.ts - b.ts);
+const podarFotos = (fotos, calidadId) => {
+  const sobran = new Set(fotosDeCalidad(fotos, calidadId).slice(0, -MAX_FOTOS).map((f) => f.id));
+  return sobran.size ? Object.fromEntries(Object.entries(fotos).filter(([id]) => !sobran.has(id))) : fotos;
+};
+
+// Ejecuta un pedido desde un estado: preparación ("Proponer") + confirmación.
+function correrPedido(estado, asigs, barcos, calidadId, fecha) {
+  const prep = prepararCola(estado.slots, barcos, estado.cierres, fecha).slots;
+  const r = aplicarPedidoFresco({ slots: prep, cierres: estado.cierres, rechazos: estado.rechazos }, asigs, { barcos, calidadId, fecha });
+  return { prep, ...r };
+}
+
+// Lleva al estado repetido (`nuevo`) los cambios hechos fuera de los pedidos:
+// la diferencia entre lo que dejó el pedido original (`esperado`) y lo que había
+// después (`real`). Devuelve null si alguien reordenó la lista a mano.
+function mezclarExternos(nuevo, esperado, real) {
+  // Slots
+  const mEsp = new Map(esperado.slots.map((s) => [s.id, s]));
+  const mReal = new Map(real.slots.map((s) => [s.id, s]));
+  const ordReal = [...real.slots].sort((a, b) => a.posicion - b.posicion);
+  const ordEsp = [...esperado.slots].sort((a, b) => a.posicion - b.posicion);
+  const comunesR = ordReal.map((s) => s.id).filter((id) => mEsp.has(id));
+  const comunesE = ordEsp.map((s) => s.id).filter((id) => mReal.has(id));
+  if (comunesR.join() !== comunesE.join()) return null;
+  const NUM = ["bolsasEntregadas", "ajusteBolsas"];
+  let slots = [...nuevo.slots].sort((a, b) => a.posicion - b.posicion)
+    .filter((s) => !mEsp.has(s.id) || mReal.has(s.id))
+    .map((s) => {
+      const e = mEsp.get(s.id), r = mReal.get(s.id);
+      if (!e || !r) return s;
+      const out = { posicion: s.posicion };
+      new Set([...Object.keys(r), ...Object.keys(s), ...Object.keys(e)]).forEach((k) => {
+        if (k === "posicion") return;
+        let v;
+        if (NUM.includes(k)) v = (s[k] || 0) + (r[k] || 0) - (e[k] || 0);
+        // Cambiado fuera de los pedidos → manda el valor real; si no, el de la repetición.
+        else v = JSON.stringify(r[k] ?? null) !== JSON.stringify(e[k] ?? null) ? r[k] : s[k];
+        if (v !== undefined) out[k] = v;
+      });
+      return out;
+    });
+  ordReal.forEach((r, i) => {
+    if (mEsp.has(r.id) || slots.some((s) => s.id === r.id)) return;
+    const sig = ordReal.slice(i + 1).find((x) => mEsp.has(x.id));
+    const idx = sig ? slots.findIndex((s) => s.id === sig.id) : -1;
+    if (idx < 0) slots.push({ ...r }); else slots.splice(idx, 0, { ...r });
+  });
+  // Cierres (globales: también los tocan pedidos de otras calidades)
+  const cEsp = new Map(esperado.cierres.map((c) => [c.id, c]));
+  const cNue = new Map(nuevo.cierres.map((c) => [c.id, c]));
+  const cierres = real.cierres.map((r) => {
+    const e = cEsp.get(r.id), n = cNue.get(r.id);
+    if (!e || !n) return r;
+    const out = { ...r };
+    out.cupoConsumido = (n.cupoConsumido || 0) + (r.cupoConsumido || 0) - (e.cupoConsumido || 0);
+    if (!!r.acumuladoBorradoPorRechazo === !!e.acumuladoBorradoPorRechazo) {
+      if (n.acumuladoBorradoPorRechazo) out.acumuladoBorradoPorRechazo = true; else delete out.acumuladoBorradoPorRechazo;
+    }
+    return out;
+  });
+  // Rechazos (contadores por "calidad:barco")
+  const rechazos = { ...real.rechazos };
+  new Set([...Object.keys(nuevo.rechazos), ...Object.keys(esperado.rechazos)]).forEach((k) => {
+    const v = (nuevo.rechazos[k] || 0) + (real.rechazos[k] || 0) - (esperado.rechazos[k] || 0);
+    rechazos[k] = Math.max(0, v);
+  });
+  return { slots: recalc(slots), cierres, rechazos };
+}
+
+// Recálculo EXACTO al corregir el pedido `pedidoId` con nuevas decisiones.
+// Devuelve { estado, fotos } con el estado final y las fotos rehechas, null si
+// faltan fotos o hubo reordenaciones a mano, o { error } si algún barco que
+// sirvió de verdad no habría podido servir con la corrección.
+function recalcularPedidosFresco(fotos, calidadId, estadoActual, pedidoId, nuevasAsigs, slotCorregido) {
+  const orden = fotosDeCalidad(fotos, calidadId);
+  const k = orden.findIndex((f) => f.id === pedidoId);
+  if (k < 0) return null;
+  const servible = (slots, id) => { const s = slots.find((x) => x.id === id); return !!s && s.estado !== "saltando_turno"; };
+  let estado = { slots: desdeFotoSlots(orden[k].slots), cierres: orden[k].cierres, rechazos: orden[k].rechazos };
+  const nuevas = {};
+  for (let j = k; j < orden.length; j++) {
+    const f = orden[j];
+    const barcos = barcosDeFoto(f);
+    const asigsOrig = desdeFotoAsigs(f.asigs);
+    const asigs = j === k ? nuevasAsigs : asigsOrig;
+    const antes = { slots: desdeFotoSlots(f.slots), cierres: f.cierres, rechazos: f.rechazos };
+    const esperado = correrPedido(antes, asigsOrig, barcos, calidadId, f.fecha);
+    const nuevo = correrPedido(estado, asigs, barcos, calidadId, f.fecha);
+    // Los que sirvieron de verdad tienen que poder servir también en la repetición.
+    for (const a of asigs) {
+      if (a.resultado !== "aceptado" || !(parseInt(a.bolsas) > 0)) continue;
+      const ok = servible(nuevo.prep, a.slotId);
+      const corregido = j === k && a.slotId === slotCorregido;
+      if (!ok && (corregido || servible(esperado.prep, a.slotId))) return { error: a.barcoId, fecha: f.fecha };
+    }
+    nuevas[f.id] = { ...fotos[f.id], slots: fotoSlots(estado.slots), cierres: estado.cierres, rechazos: estado.rechazos, asigs: fotoAsigs(asigs) };
+    const real = j + 1 < orden.length
+      ? { slots: desdeFotoSlots(orden[j + 1].slots), cierres: orden[j + 1].cierres, rechazos: orden[j + 1].rechazos }
+      : estadoActual;
+    estado = mezclarExternos(nuevo, esperado, real);
+    if (!estado) return null;
+  }
+  return { estado, fotos: { ...fotos, ...nuevas }, pedidosRecalculados: orden.length - k };
 }
 
 function makeSlotsForBarco(barco, startPos) {
@@ -809,7 +1075,7 @@ function TabLista({ slots, barcos, cierres, calidadNombre, setSlots, exclusiones
 
 /* ── TAB PEDIDO ────────────────────────────────────────────── */
 function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial, historial, pedidoActivo, setPedidoActivo,
-                     exclusiones, setExclusiones, rechazos, setRechazos, calidadActiva, snapshot }) {
+                     exclusiones, setExclusiones, rechazos, setRechazos, calidadActiva, snapshot, registrarFoto }) {
   const [fecha, setFecha] = useState(hoy());
   const [desc,  setDesc]  = useState("");
 
@@ -845,41 +1111,12 @@ function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial,
   );
 
   const iniciar = () => {
-    let cur = [...slots]; let changed = false;
-    // FIX: un barco "cobrando" que ya no tiene cupo (restante ≤ 0) nunca sale
-    // en candidatos ni lo rota el bucle de bloqueados, y se quedaba anclado en
-    // su puesto. Se cierra su turno como si sirviese 0 bolsas: rota a su sitio
-    // y el exceso/remanente pasa a su siguiente ciclo, igual que un pedido.
-    cur.filter((s) =>
-      s.estado === "cobrando" &&
-      getRestante(s, cierres, barcos) <= 0 &&
-      !isBoatFullyClosed(cierres, s.barcoId, barcos)
-    ).forEach((s) => {
-      cur = processAssignment(cur, barcos, cierres, s.id, 0, fecha).newSlots;
-      changed = true;
-    });
-    // Avanza barcos saltando_turno al frente
-    while (cur.length > 0 && cur[0].estado === "saltando_turno") {
-      cur = rotarFrente(cur, { estado: "en_espera", bolsasEntregadas: 0, ajusteBolsas: 0 }, fecha);
-      changed = true;
-    }
-    // FIX: avanza barcos bloqueados (cupo ≤ 0, sin acumulado, no cobrando) al final
-    let safety = 0;
-    while (cur.length > 0 && safety < 20) {
-      const front = cur[0];
-      const restante = getRestante(front, cierres, barcos);
-      const acum     = acumuladoPendiente(front.barcoId, cierres);
-      const esCerradoTotal = isBoatFullyClosed(cierres, front.barcoId, barcos);
-      if (restante <= 0 && acum <= 0 && front.estado !== "cobrando" && !esCerradoTotal) {
-        // Perdona deuda y rota al lugar que le toca por fecha
-        cur = rotarFrente(cur, { bolsasEntregadas: 0, ajusteBolsas: Math.max(0, front.ajusteBolsas), estado: "en_espera" }, fecha);
-        changed = true;
-        safety++;
-      } else break;
-    }
+    const { slots: cur, changed } = prepararCola(slots, barcos, cierres, fecha);
     if (changed) setSlots(cur);
     setPedidoActivo({
       fecha, desc,
+      // Estado previo a "Proponer": foto para poder corregir este pedido con recálculo exacto.
+      _antes: { slots, cierres, rechazos, barcos: barcos.map((b) => [b.id, b.numBateas]) },
       asigs: candidatosBase.map((c) => ({
         slotId: c.slot.id, barcoId: c.barco?.id, barcoNombre: c.barco?.nombre,
         posicion: c.slot.posicion, cupoDisp: c.cupoDisp, bolsas: String(c.cupoDisp),
@@ -896,96 +1133,18 @@ function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial,
     if (!pedidoActivo) return;
     const retroConfirmado = esPedidoRetro(pedidoActivo.fecha, slots, historial);
     snapshot && snapshot(`Confirmar pedido — ${pedidoActivo.fecha}`);
-    let ns = [...slots]; let nc = [...cierres];
-    let nuevosRechazos = { ...rechazos };
-    const lineas = [];
-
-    // Guardar qué slots estaban cobrando ANTES de procesar este pedido
-    const cobrandoAntes = new Set(slots.filter((s) => s.estado === "cobrando").map((s) => s.id));
-
-    pedidoActivo.asigs.forEach((asig) => {
-      const key = `${calidadActiva}:${asig.barcoId}`;
-      if (asig.resultado === "aceptado") {
-        const b = parseInt(asig.bolsas) || 0;
-        if (b > 0) {
-          lineas.push({ barcoNombre: asig.barcoNombre, bolsas: b });
-          const r = processAssignment(ns, barcos, nc, asig.slotId, b, pedidoActivo.fecha);
-          ns = r.newSlots; nc = r.newCierres;
-          nuevosRechazos[key] = 0;
-        }
-      } else if (asig.resultado === "rechazado") {
-        const acumPend = acumuladoPendiente(asig.barcoId, nc);
-        if (acumPend > 0) {
-          const cuenta = (nuevosRechazos[key] || 0) + 1;
-          if (cuenta >= 3) {
-            nc = nc.map((c) =>
-              c.barcoId === asig.barcoId && c.fechaFin && c.cupoAcumulado > c.cupoConsumido
-                ? { ...c, cupoConsumido: c.cupoAcumulado, acumuladoBorradoPorRechazo: true }
-                : c
-            );
-            nuevosRechazos[key] = 0;
-            ns = ns.map((s) => {
-              if (s.barcoId !== asig.barcoId) return s;
-              const cupoNorm = Math.max(0, s.cupoCiclo + s.ajusteBolsas);
-              const queda    = cupoNorm - s.bolsasEntregadas;
-              if (queda <= 0 || s.estado === "cobrando") {
-                return { ...s, bolsasEntregadas: 0, ajusteBolsas: Math.max(0, s.ajusteBolsas), estado: "en_espera" };
-              }
-              return s;
-            });
-            const afectados   = ns.filter((s) => s.barcoId === asig.barcoId && s.estado === "en_espera" && s.bolsasEntregadas === 0);
-            const noAfectados = ns.filter((s) => !(s.barcoId === asig.barcoId && afectados.find((a) => a.id === s.id)));
-            ns = [...noAfectados];
-            afectados.forEach((s) => insertPorTurno(ns, { ...s, ultimoTurno: pedidoActivo.fecha }, pedidoActivo.fecha));
-            ns = recalc(ns);
-          } else {
-            nuevosRechazos[key] = cuenta;
-          }
-        } else {
-          // NORMA "vuelta atrás" (Opción 2): un barco que saltó al frente para
-          // cobrar (guarda anclaId) y ahora RECHAZA el pedido estando cobrando,
-          // vuelve a colocarse justo detrás de su barco-ancla, conservando el
-          // cupo ya servido este turno (no se resetea bolsasEntregadas).
-          const slotActual = ns.find((s) => s.id === asig.slotId);
-          if (slotActual && slotActual.estado === "cobrando" &&
-              cobrandoAntes.has(asig.slotId) && slotActual.anclaId) {
-            const idxC = ns.findIndex((s) => s.id === asig.slotId);
-            const [cSlot] = ns.splice(idxC, 1);
-            const limpio  = { ...cSlot, estado: "en_espera", anclaId: null };
-            const anclaIdx = ns.findIndex((s) => s.id === cSlot.anclaId);
-            if (anclaIdx >= 0) ns.splice(anclaIdx + 1, 0, limpio);
-            else ns.push(limpio); // fallback: ancla ya no está → al final
-            ns = recalc(ns);
-          }
-        }
-      }
-    });
-
-    // ── POST-PROCESO: si hay barcos que acaban de servir y siguen cobrando,
-    // mover al final del bloque cobrando los que rechazaron estando cobrando.
-    // Así el que sirvió queda siempre por delante del que rechazó.
-    const recienCobrando = new Set(
-      pedidoActivo.asigs
-        .filter((a) => a.resultado === "aceptado")
-        .map((a) => a.slotId)
-        .filter((id) => ns.find((s) => s.id === id)?.estado === "cobrando")
-    );
-
-    if (recienCobrando.size > 0) {
-      const rechazadosCobrando = pedidoActivo.asigs.filter(
-        (a) => a.resultado === "rechazado" && cobrandoAntes.has(a.slotId) &&
-               ns.find((s) => s.id === a.slotId)?.estado === "cobrando"
-      );
-      rechazadosCobrando.forEach((asig) => {
-        const idx = ns.findIndex((s) => s.id === asig.slotId);
-        if (idx < 0) return;
-        const [slot] = ns.splice(idx, 1);
-        insertAlFinalDeCobrando(ns, slot);
-      });
-      if (rechazadosCobrando.length > 0) ns = recalc(ns);
-    }
+    const { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas } = aplicarPedidoFresco(
+      { slots, cierres, rechazos }, pedidoActivo.asigs,
+      { barcos, calidadId: calidadActiva, fecha: pedidoActivo.fecha });
 
     setSlots(ns); setCierres(nc); setRechazos(nuevosRechazos);
+    // Foto solo si nada cambió entre "Proponer" y "Confirmar" (si no, la repetición no sería fiel).
+    const antes = pedidoActivo._antes;
+    const fotoFiel = !!antes &&
+      JSON.stringify(prepararCola(antes.slots, barcos, antes.cierres, pedidoActivo.fecha).slots) === JSON.stringify(slots) &&
+      JSON.stringify(antes.cierres) === JSON.stringify(cierres) &&
+      JSON.stringify(antes.rechazos) === JSON.stringify(rechazos) &&
+      JSON.stringify(antes.barcos) === JSON.stringify(barcos.map((b) => [b.id, b.numBateas]));
     // El pedido se guarda en su sitio por fecha (el historial va de más nuevo a
     // más viejo) y con tsOrden = momento efectivo, para que un pedido tardío
     // cuente en el período que le corresponde (p. ej. cupos de cierres).
@@ -996,6 +1155,11 @@ function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial,
       tsOrden: retroConfirmado ? new Date(pedidoActivo.fecha + "T12:00:00").getTime() : ahora,
       ...(retroConfirmado ? { registradoTarde: true } : {}),
     };
+    if (fotoFiel && registrarFoto) registrarFoto(nuevoPedido.id, {
+      calidadId: calidadActiva, ts: ahora, fecha: pedidoActivo.fecha,
+      slots: fotoSlots(antes.slots), cierres: antes.cierres, rechazos: antes.rechazos,
+      barcos: antes.barcos, asigs: fotoAsigs(pedidoActivo.asigs),
+    });
     setHistorial((h) => {
       const arr = [...h];
       const i = arr.findIndex((p) => (p.fecha || "") <= nuevoPedido.fecha);
@@ -1957,10 +2121,51 @@ function TabExclusiones({ barcos, exclusiones, setExclusiones, calidades, calida
 }
 
 /* ── TAB HISTORIAL ─────────────────────────────────────────── */
-function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
+function ModalCorreccionFresco({ pedido, lineaIdx, barcos, exactoPosible, nPost, onConfirm, onCancel }) {
+  const linea = pedido.lineas[lineaIdx];
+  const yaSirvieron = new Set(pedido.lineas.map((l) => l.barcoId || l.barcoNombre));
+  const opciones = barcos.filter((b) => b.activo && !yaSirvieron.has(b.id) && !yaSirvieron.has(b.nombre))
+    .sort((a, b) => a.nombre.localeCompare(b.nombre));
+  const [barcoId, setBarcoId] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [autor, setAutor] = useState("");
+  const valido = barcoId && motivo.trim() && autor.trim();
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000a", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
+      <Card style={{ maxWidth: 480, width: "100%", maxHeight: "90vh", overflowY: "auto" }}>
+        <div className="cond" style={{ fontSize: 20, fontWeight: 800, color: C.orange, marginBottom: 6 }}>✎ Corregir pedido</div>
+        <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16 }}>
+          Pedido {pedido.fecha}{pedido.desc ? ` · ${pedido.desc}` : ""} — registrado a <strong style={{ color: C.text }}>{linea.barcoNombre}</strong> · {linea.bolsas} bolsas
+        </div>
+        <Label>Barco que realmente sirvió</Label>
+        <Sel value={barcoId} onChange={(e) => setBarcoId(e.target.value)} style={{ marginBottom: 12 }}>
+          <option value="">Seleccionar barco...</option>
+          {opciones.map((b) => <option key={b.id} value={b.id}>{b.nombre}</option>)}
+        </Sel>
+        <Label>Motivo de la corrección</Label>
+        <Input value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej.: se anotó el barco de al lado" style={{ marginBottom: 12 }} />
+        <Label>Corregido por</Label>
+        <Input value={autor} onChange={(e) => setAutor(e.target.value)} placeholder="Nombre de quien corrige" style={{ marginBottom: 12 }} />
+        <div style={{ fontSize: 12, color: C.textDim, marginBottom: 16 }}>
+          {exactoPosible
+            ? <>Recálculo <strong style={{ color: C.green }}>exacto</strong>: se rehace la lista desde este pedido{nPost > 0 ? `, repitiendo los ${nPost} pedido(s) posteriores de esta calidad con sus mismas decisiones` : ""}. Se ajustan posiciones, cupos, acumulados y rechazos.</>
+            : <><strong style={{ color: C.orange }}>Solo se corrige el registro</strong>: este pedido no tiene foto guardada (anterior a esta función o fuera de los últimos {MAX_FOTOS}). La lista no se toca; revisa a mano la posición y el cupo de los dos barcos.</>}
+          {" "}La corrección queda registrada y se puede deshacer con "Deshacer".
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Btn onClick={() => onConfirm({ barcoId, motivo, autor })} color={C.orange} disabled={!valido} style={{ flex: 1 }}>Confirmar corrección</Btn>
+          <Btn outline onClick={onCancel}>Cancelar</Btn>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos = [], fotosPedido = {}, calidadActiva, bloqueado, onCorregir }) {
   const [desde, setDesde] = useState("");
   const [hasta, setHasta] = useState("");
-  const [vista, setVista] = useState("pedidos"); // "pedidos" | "barcos"
+  const [vista, setVista] = useState("pedidos"); // "pedidos" | "barcos" | "correcciones"
+  const [corrigiendo, setCorrigiendo] = useState(null); // { pedidoId, lineaIdx }
 
   const filtrado = useMemo(() => {
     return historial.filter((p) => {
@@ -1970,24 +2175,43 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
     });
   }, [historial, desde, hasta]);
 
+  // Por barco: bolsas totales y detalle de sus pedidos (un pedido cuenta una vez
+  // aunque sirvan varios ciclos del mismo barco).
   const resumenPorBarco = useMemo(() => {
     const mapa = {};
     filtrado.forEach((p) => {
       p.lineas.forEach((l) => {
-        if (!mapa[l.barcoNombre]) mapa[l.barcoNombre] = { bolsas: 0, pedidos: 0 };
-        mapa[l.barcoNombre].bolsas  += l.bolsas;
-        mapa[l.barcoNombre].pedidos += 1;
+        const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { bolsas: 0, porPedido: new Map() });
+        d.bolsas += l.bolsas;
+        const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, bolsas: 0, tarde: !!p.registradoTarde, corregido: false };
+        e.bolsas += l.bolsas;
+        if ((l.correcciones || []).length) e.corregido = true;
+        d.porPedido.set(p.id, e);
       });
     });
-    return Object.entries(mapa).sort((a, b) => b[1].bolsas - a[1].bolsas);
+    return Object.entries(mapa)
+      .map(([nombre, d]) => {
+        const lista = [...d.porPedido.values()].sort((a, b) => (b.fecha || "").localeCompare(a.fecha || "") || b.ts - a.ts);
+        return [nombre, { bolsas: d.bolsas, pedidos: lista.length, lista }];
+      })
+      .sort((a, b) => b[1].bolsas - a[1].bolsas);
   }, [filtrado]);
+  const [barcoAbierto, setBarcoAbierto] = useState(null);
 
   const exportarExcel = () => {
     const wb = XLSX.utils.book_new();
     // Hoja 1: detalle de pedidos
-    const detalleData = [["Fecha", "Descripción", "Barco", "Bolsas"]];
-    filtrado.forEach((p) => p.lineas.forEach((l) => detalleData.push([p.fecha, p.desc || "", l.barcoNombre, l.bolsas])));
+    const detalleData = [["Fecha", "Descripción", "Barco", "Bolsas", "Corregido", "Barco original", "Motivo", "Corregido por", "Fecha corrección"]];
+    filtrado.forEach((p) => p.lineas.forEach((l) => {
+      const cs = l.correcciones || []; const ult = cs[cs.length - 1];
+      detalleData.push([p.fecha, p.desc || "", l.barcoNombre, l.bolsas, cs.length ? "Sí" : "", cs.length ? cs[0].deBarco : "", ult?.motivo || "", ult?.autor || "", ult?.fecha || ""]);
+    }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalleData), "Historial");
+    if (correccionesFiltradas.length) {
+      const corr = [["Fecha corrección", "Fecha pedido", "Barco registrado", "Barco correcto", "Bolsas", "Motivo", "Corregido por", "Recálculo"]];
+      correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.aBarco, c.bolsas, c.motivo, c.autor, c.metodo]));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
+    }
     // Hoja 2: resumen por barco
     const resumenData = [["Barco", "Total bolsas", "Nº pedidos"]];
     resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos]));
@@ -1995,6 +2219,12 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_mejillon${sufijo}.xlsx`);
   };
+
+  const correccionesFiltradas = useMemo(
+    () => filtrado.flatMap((pedido) => pedido.lineas.flatMap((l) => (l.correcciones || []).map((c) => ({ pedido, c }))))
+      .sort((a, b) => b.c.ts - a.c.ts),
+    [filtrado]
+  );
 
   const totalBolsas = filtrado.reduce((s, p) => s + p.lineas.reduce((ss, l) => ss + l.bolsas, 0), 0);
 
@@ -2038,13 +2268,13 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
             <Input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} />
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            {["pedidos", "barcos"].map((v) => (
+            {["pedidos", "barcos", "correcciones"].map((v) => (
               <button key={v} onClick={() => setVista(v)} style={{
                 padding: "8px 14px", borderRadius: 8, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 700, fontFamily: "'Barlow', sans-serif",
                 background: vista === v ? C.blue : C.navy, color: vista === v ? "#fff" : C.textMid,
               }}>
-                {v === "pedidos" ? "Por pedido" : "Por barco"}
+                {v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : `Correcciones (${correccionesFiltradas.length})`}
               </button>
             ))}
           </div>
@@ -2083,18 +2313,72 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
                   </span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {p.lineas.map((l, i) => (
-                    <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "6px 12px", borderRadius: 8, background: "#0a2010", fontSize: 13 }}>
-                      <span style={{ color: C.text }}>{l.barcoNombre}</span>
-                      <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.bolsas} bolsas</span>
-                    </div>
-                  ))}
+                  {p.lineas.map((l, i) => {
+                    const cs = l.correcciones || [];
+                    return (
+                      <div key={i} style={{ padding: "6px 12px", borderRadius: 8, background: cs.length ? "#201505" : "#0a2010", border: cs.length ? `1px solid ${C.orange}50` : "1px solid transparent", fontSize: 13 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span style={{ color: C.text }}>
+                            {l.barcoNombre}
+                            {cs.length > 0 && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange, border: `1px solid ${C.orange}`, borderRadius: 10, padding: "1px 7px" }}>✎ CORREGIDO</span>}
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{l.bolsas} bolsas</span>
+                            {onCorregir && (
+                              <button disabled={bloqueado} onClick={() => setCorrigiendo({ pedidoId: p.id, lineaIdx: i })}
+                                title={bloqueado ? "Termina o cancela el pedido en curso para corregir" : "Corregir el barco de esta línea"}
+                                style={{ background: "transparent", border: `1px solid ${C.border2}`, color: C.orange, borderRadius: 6, padding: "2px 8px", fontSize: 11, cursor: bloqueado ? "not-allowed" : "pointer", opacity: bloqueado ? 0.4 : 1 }}>✎ Corregir</button>
+                            )}
+                          </span>
+                        </div>
+                        {cs.map((c, k) => (
+                          <div key={k} style={{ fontSize: 11, color: C.textMid, marginTop: 4 }}>
+                            {c.fecha} · <span style={{ textDecoration: "line-through" }}>{c.deBarco}</span> → {c.aBarco} · «{c.motivo}» · por {c.autor} · {c.metodo === "exacto" ? "lista recalculada" : "solo registro"}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
                 </div>
               </Card>
             );
           })}
         </div>
       )}
+
+      {/* Vista de correcciones */}
+      {vista === "correcciones" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {correccionesFiltradas.length === 0 && <div style={{ textAlign: "center", padding: 40, color: C.textDim }}>Sin correcciones en el periodo seleccionado</div>}
+          {correccionesFiltradas.map(({ pedido, c }, i) => (
+            <Card key={i} style={{ padding: "12px 16px", borderColor: `${C.orange}60` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <span style={{ textDecoration: "line-through", color: C.textMid }}>{c.deBarco}</span> → <strong>{c.aBarco}</strong>
+                  <span style={{ color: C.textDim, fontSize: 11 }}> · {c.bolsas} bolsas · pedido {pedido.fecha}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: C.textDim }}>{c.fecha} · {c.autor}</span>
+              </div>
+              <div style={{ fontSize: 12, color: C.textMid, marginTop: 4 }}>«{c.motivo}» · {c.metodo === "exacto" ? "lista recalculada" : "solo registro (lista sin tocar)"}</div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {corrigiendo && (() => {
+        const pedido = historial.find((x) => x.id === corrigiendo.pedidoId);
+        if (!pedido) return null;
+        const linea = pedido.lineas[corrigiendo.lineaIdx];
+        const orden = fotosDeCalidad(fotosPedido, calidadActiva);
+        const k = orden.findIndex((f) => f.id === pedido.id);
+        const exactoPosible = !!linea?.slotId && k >= 0;
+        return (
+          <ModalCorreccionFresco pedido={pedido} lineaIdx={corrigiendo.lineaIdx} barcos={barcos}
+            exactoPosible={exactoPosible} nPost={k >= 0 ? orden.length - 1 - k : 0}
+            onCancel={() => setCorrigiendo(null)}
+            onConfirm={(datos) => { onCorregir(corrigiendo.pedidoId, corrigiendo.lineaIdx, datos); setCorrigiendo(null); }} />
+        );
+      })()}
 
       {/* Vista por barco */}
       {vista === "barcos" && (
@@ -2115,14 +2399,41 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot }) {
               {resumenPorBarco.length === 0 && (
                 <tr><td colSpan={4} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>
               )}
-              {resumenPorBarco.map(([nombre, d], i) => (
-                <tr key={nombre} style={{ background: i % 2 === 0 ? C.surface : C.bg, borderBottom: `1px solid ${C.border}` }}>
-                  <td style={{ padding: "10px 16px", fontWeight: 600, color: C.text }}>{nombre}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.bolsas}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
-                  <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round(d.bolsas / d.pedidos)}</td>
-                </tr>
-              ))}
+              {resumenPorBarco.map(([nombre, d], i) => {
+                const abierto = barcoAbierto === nombre;
+                return (
+                  <Fragment key={nombre}>
+                    <tr onClick={() => setBarcoAbierto(abierto ? null : nombre)} title={abierto ? "Ocultar pedidos" : "Ver pedidos de este barco"}
+                      style={{ background: abierto ? C.navy : i % 2 === 0 ? C.surface : C.bg, borderBottom: `1px solid ${C.border}`, cursor: "pointer" }}>
+                      <td style={{ padding: "10px 16px", fontWeight: 600, color: C.text }}>
+                        <span style={{ display: "inline-block", width: 14, color: C.accent }}>{abierto ? "▾" : "▸"}</span>{nombre}
+                      </td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.bolsas}</td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round(d.bolsas / d.pedidos)}</td>
+                    </tr>
+                    {abierto && (
+                      <tr style={{ background: C.bg, borderBottom: `1px solid ${C.border}` }}>
+                        <td colSpan={4} style={{ padding: "8px 16px 14px 34px" }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {d.lista.map((e) => (
+                              <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : "#0a2010", fontSize: 13 }}>
+                                <span style={{ color: C.text }}>
+                                  <span className="mono" style={{ fontWeight: 700 }}>{e.fecha}</span>
+                                  {e.desc && <span style={{ marginLeft: 10, color: C.textMid }}>{e.desc}</span>}
+                                  {e.tarde && <span style={{ marginLeft: 8, fontSize: 10, color: C.accentL }} title="Registrado después del día del pedido">⏱</span>}
+                                  {e.corregido && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange }} title="Este pedido tiene una corrección">✎</span>}
+                                </span>
+                                <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{e.bolsas} bolsas</span>
+                              </div>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -2491,6 +2802,10 @@ export default function App() {
   const [patronBarcoId,  setPatronBarcoId]  = useState(null);
   const [exclusiones,    setExclusiones]    = useState([]);   // {id, barcoId, calidadId, fechaInicio, fechaFin}
   const [rechazos,       setRechazos]       = useState({});   // { "calidadId:barcoId": contador }
+  // Fotos para corregir pedidos con recálculo exacto: { [pedidoId]: foto }. Van APARTE del
+  // estado compartido (los socios no las descargan en su refresco de cada 5 s).
+  const [fotosPedido,    setFotosPedido]    = useState({});
+  const registrarFoto = (id, foto) => setFotosPedido((fs) => podarFotos({ ...fs, [id]: foto }, foto.calidadId));
   const [loaded,         setLoaded]         = useState(false);
 
   // Derivados de la calidad activa
@@ -2532,7 +2847,7 @@ export default function App() {
     undoStack.current.push({
       etiqueta,
       ts: Date.now(),
-      data: JSON.parse(JSON.stringify({ barcos, cierres, calidades, listas, exclusiones, rechazos })),
+      data: JSON.parse(JSON.stringify({ barcos, cierres, calidades, listas, exclusiones, rechazos, fotosPedido })),
     });
     // sin límite, pero protegemos memoria por si acaso (1000 acciones)
     if (undoStack.current.length > 1000) undoStack.current.shift();
@@ -2548,6 +2863,7 @@ export default function App() {
     setListas(snap.data.listas);
     setExclusiones(snap.data.exclusiones);
     setRechazos(snap.data.rechazos);
+    if (snap.data.fotosPedido) setFotosPedido(snap.data.fotosPedido);
     setPedidoActivo(null);
     // si la calidad activa fue borrada en el snapshot, recolócala
     if (!snap.data.calidades.find((c) => c.id === calidadActiva)) {
@@ -2607,6 +2923,7 @@ export default function App() {
     }
     if (!rol) return { error: "clave" };
     await descargarEstado();
+    await descargarFotos();
     return { rol };
   };
 
@@ -2626,10 +2943,39 @@ export default function App() {
   // Cierra la sesión: la clave desaparece de memoria y se corta el sondeo.
   const salir = () => {
     cerrarSesion();
+    fotosListas.current = false;
+    fotosRemotasOk.current = false;
     setRole(null);
     setPatronBarcoId(null);
     setLoaded(false);
   };
+
+  /* Fotos para el recálculo exacto de correcciones: solo oficina.
+     Van aparte del estado (RPC propia) para que los socios no las descarguen.
+     Solo se suben a Supabase si se pudieron leer de allí, para no pisar las
+     del servidor con una copia vacía tras un fallo de red. */
+  const fotosRemotasOk = useRef(false);
+  const fotosUltimoJson = useRef(null);
+  const fotosListas = useRef(false); // no escribir la caché local antes de haberla leído
+  const descargarFotos = async () => {
+    let local = null;
+    try { const raw = localStorage.getItem("mejillon-fotos"); if (raw) local = JSON.parse(raw); } catch (_) {}
+    const remoto = await cargarFotosRemoto().catch(() => null);
+    fotosRemotasOk.current = remoto !== null;
+    const f = remoto && Object.keys(remoto).length ? remoto : (local || remoto || {});
+    fotosUltimoJson.current = JSON.stringify(remoto ?? null);
+    setFotosPedido(f);
+    fotosListas.current = true;
+  };
+  useEffect(() => {
+    if (!loaded || role !== "oficinista" || !fotosListas.current) return;
+    const json = JSON.stringify(fotosPedido);
+    try { localStorage.setItem("mejillon-fotos", json); } catch (_) {}
+    if (fotosRemotasOk.current && json !== fotosUltimoJson.current) {
+      fotosUltimoJson.current = json;
+      guardarFotosRemoto(fotosPedido);
+    }
+  }, [fotosPedido, loaded, role]);
 
   // Guardado: el oficinista escribe en Supabase; todos guardan caché local
   useEffect(() => {
@@ -2686,6 +3032,7 @@ export default function App() {
         setCalidadActiva(s.calidades.find((c) => c.id === s.calidadActiva) ? s.calidadActiva : s.calidades[0]?.id ?? "");
         setExclusiones(s.exclusiones ?? []);
         setRechazos(s.rechazos ?? {});
+        setFotosPedido({}); // las fotos ya no corresponden a los datos restaurados
         setPedidoActivo(null);
         undoStack.current = [];
         setUndoCount(0);
@@ -2769,6 +3116,68 @@ export default function App() {
   }
 
   /* ── VISTA OFICINISTA ── */
+  /* ── CORREGIR UN PEDIDO (barco equivocado) ── */
+  const corregirPedido = (pedidoId, lineaIdx, { barcoId, motivo, autor }) => {
+    const pedido = historial.find((p) => p.id === pedidoId);
+    const linea = pedido?.lineas[lineaIdx];
+    const barcoB = barcos.find((b) => b.id === barcoId);
+    if (!pedido || !linea || !barcoB || linea.barcoId === barcoId) return;
+
+    // 1) Recálculo exacto si hay foto de este pedido (y de los posteriores de la calidad).
+    let exacto = null, slotB = null;
+    const f = fotosPedido[pedidoId];
+    if (f && linea.slotId) {
+      const asigs = desdeFotoAsigs(f.asigs);
+      const iA = asigs.findIndex((a) => a.slotId === linea.slotId);
+      const iB = asigs.findIndex((a) => a.barcoId === barcoId);
+      if (iA >= 0) {
+        if (iB >= 0) slotB = asigs[iB].slotId;
+        else {
+          const prep = prepararCola(desdeFotoSlots(f.slots), barcosDeFoto(f), f.cierres, f.fecha).slots;
+          const delB = prep.filter((x) => x.barcoId === barcoId);
+          slotB = (delB.find((x) => x.estado !== "saltando_turno") || delB[0])?.id || null;
+        }
+        if (slotB) {
+          const nuevaB = { slotId: slotB, barcoId, barcoNombre: barcoB.nombre, resultado: "aceptado", bolsas: String(linea.bolsas) };
+          let nuevas = asigs.map((a, i) => (i === iA ? { ...a, resultado: "pendiente" } : a));
+          nuevas = iB >= 0 ? nuevas.map((a, i) => (i === iB ? nuevaB : a)) : [...nuevas.slice(0, iA + 1), nuevaB, ...nuevas.slice(iA + 1)];
+          exacto = recalcularPedidosFresco(fotosPedido, calidadActiva, { slots, cierres, rechazos }, pedidoId, nuevas, slotB);
+        }
+      }
+    }
+    if (exacto && exacto.error) {
+      alert(`No se puede aplicar la corrección: ${barcos.find((b) => b.id === exacto.error)?.nombre || "un barco"} ` +
+        `estaría saltando turno (o ya no existe) en el pedido del ${exacto.fecha} y no habría podido servir. Revisa los datos.`);
+      return;
+    }
+
+    snapshot(`Corregir pedido — ${pedido.fecha}`);
+    const registro = {
+      ts: Date.now(), fecha: hoy(), motivo: motivo.trim(), autor: autor.trim(),
+      deBarco: linea.barcoNombre, deBarcoId: linea.barcoId ?? null, aBarco: barcoB.nombre, aBarcoId: barcoId,
+      bolsas: linea.bolsas, metodo: exacto ? "exacto" : "solo registro",
+      ...(exacto ? { pedidosRecalculados: exacto.pedidosRecalculados } : {}),
+    };
+    const nuevaLinea = {
+      ...linea, barcoNombre: barcoB.nombre, barcoId, slotId: exacto ? slotB : linea.slotId,
+      correcciones: [...(linea.correcciones || []), registro],
+    };
+    if (exacto) {
+      setSlots(exacto.estado.slots);
+      setCierres(exacto.estado.cierres);
+      setRechazos(exacto.estado.rechazos);
+      setFotosPedido(exacto.fotos);
+    }
+    setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
+      ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+    })));
+    if (!exacto) {
+      alert("Corrección registrada en el historial. La lista NO se ha modificado: este pedido no tiene foto guardada " +
+        "(es anterior a esta función, de hace más de " + MAX_FOTOS + " pedidos, o hubo cambios manuales en la lista). " +
+        "Revisa a mano en la pestaña Lista la posición y el cupo de los dos barcos.");
+    }
+  };
+
   const calidadNombre = calidades.find((c) => c.id === calidadActiva)?.nombre ?? "";
 
   if (!loaded) {
@@ -2873,11 +3282,12 @@ export default function App() {
 
         <main style={{ maxWidth: 960, margin: "0 auto", padding: "28px 24px" }}>
           {tab === "lista"     && <TabLista      slots={slots} barcos={barcos} cierres={cierres} calidadNombre={calidadNombre} setSlots={setSlots} exclusiones={exclusiones} calidadActiva={calidadActiva} />}
-          {tab === "pedido"    && <TabPedido     slots={slots} barcos={barcos} cierres={cierres} setCierres={setCierres} setSlots={setSlots} setHistorial={setHistorial} historial={historial} pedidoActivo={pedidoActivo} setPedidoActivo={setPedidoActivo} calidadNombre={calidadNombre} exclusiones={exclusiones} setExclusiones={setExclusiones} rechazos={rechazos} setRechazos={setRechazos} calidadActiva={calidadActiva} snapshot={snapshot} />}
+          {tab === "pedido"    && <TabPedido     slots={slots} barcos={barcos} cierres={cierres} setCierres={setCierres} setSlots={setSlots} setHistorial={setHistorial} historial={historial} pedidoActivo={pedidoActivo} setPedidoActivo={setPedidoActivo} calidadNombre={calidadNombre} exclusiones={exclusiones} setExclusiones={setExclusiones} rechazos={rechazos} setRechazos={setRechazos} calidadActiva={calidadActiva} snapshot={snapshot}  registrarFoto={registrarFoto} />}
           {tab === "barcos"    && <TabBarcos     barcos={barcos} slots={slots} cierres={cierres} listas={listas} calidades={calidades} calidadNombre={calidadNombre} setBarcos={setBarcos} setSlots={setSlots} setSlotsTodas={setSlotsTodas} setCierres={setCierres} snapshot={snapshot} />}
           {tab === "cierres"   && <TabCierres    barcos={barcos} cierres={cierres} setCierres={setCierres} historial={historial} snapshot={snapshot} />}
           {tab === "exclusiones" && <TabExclusiones barcos={barcos} exclusiones={exclusiones} setExclusiones={setExclusiones} calidades={calidades} calidadActiva={calidadActiva} snapshot={snapshot} />}
-          {tab === "historial" && <TabHistorial  historial={historial} calidadNombre={calidadNombre} setHistorial={setHistorial} snapshot={snapshot} />}
+          {tab === "historial" && <TabHistorial  historial={historial} calidadNombre={calidadNombre} setHistorial={setHistorial} snapshot={snapshot}
+                                    barcos={barcos} fotosPedido={fotosPedido} calidadActiva={calidadActiva} bloqueado={!!pedidoActivo} onCorregir={corregirPedido} />}
           {tab === "config"    && <TabConfiguracion barcos={barcos} setBarcos={setBarcos} calidades={calidades} addCalidad={addCalidad} deleteCalidad={deleteCalidad} listas={listas} exportarBackup={exportarBackup} importarBackup={importarBackup} />}
         </main>
       </div>

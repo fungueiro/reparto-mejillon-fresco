@@ -8,7 +8,7 @@ repositorio de lo que hay en la base de datos.
 |---|---|
 | `01_accesos_por_rol.sql` | aplicada |
 | `02_cerrar_acceso_directo.sql` | **PENDIENTE** — ver instrucciones dentro |
-| `05_fotos_correcciones.sql` | **PENDIENTE** — opcional, aditiva: guarda en el servidor las fotos del recálculo exacto de correcciones |
+| `05_fotos_correcciones.sql` | aplicada — aditiva: guarda en el servidor las fotos del recálculo exacto de correcciones |
 
 ## Por qué existe esto
 

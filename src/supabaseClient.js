@@ -65,6 +65,24 @@ export async function guardarEstadoRemoto(estado) {
   return !error;
 }
 
+/* ── FOTOS PARA EL RECÁLCULO DE CORRECCIONES (migración 05) ─────
+   Solo oficina: los socios no las descargan en su refresco de cada 5 s.
+   Sin la migración la RPC no existe: se devuelve null/false y la app
+   sigue funcionando con la copia local del navegador. */
+export async function cargarFotosRemoto() {
+  if (!sesion || sesion.rol !== "oficinista") return null;
+  const { data, error } = await supabase.rpc("cargar_fotos_pedido", { p_pass: sesion.pass });
+  if (error) { console.warn("Fotos de recálculo no disponibles:", error.message); return null; }
+  return data || {};
+}
+
+export async function guardarFotosRemoto(fotos) {
+  if (!sesion || sesion.rol !== "oficinista") return false;
+  const { error } = await supabase.rpc("guardar_fotos_pedido", { p_pass: sesion.pass, p_data: fotos });
+  if (error) { console.warn("No se guardaron las fotos de recálculo:", error.message); return false; }
+  return true;
+}
+
 // Cambia la contraseña de oficinista. Exige la actual.
 export async function cambiarPass(actual, rolDestino, nueva) {
   const { data, error } = await supabase.rpc("cambiar_pass", {

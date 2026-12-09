@@ -254,12 +254,14 @@ function prepararCola(slots, barcos, cierres, fecha) {
 }
 
 // Confirmación de un pedido. asigs = [{ slotId, barcoId, barcoNombre, resultado, bolsas }].
-// Devuelve el estado nuevo (slots, cierres, rechazos) y las líneas del historial.
+// Devuelve el estado nuevo (slots, cierres, rechazos), las líneas del historial
+// (los que sirven) y el registro de los que rechazan (rechazados).
 function aplicarPedidoFresco(estado, asigs, { barcos, calidadId, fecha }) {
   const slots = estado.slots, rechazos = estado.rechazos || {};
   let ns = [...slots]; let nc = [...estado.cierres];
   let nuevosRechazos = { ...rechazos };
   const lineas = [];
+  const rechazados = [];   // registro permanente de cada rechazo de este pedido
 
   // Guardar qué slots estaban cobrando ANTES de procesar este pedido
   const cobrandoAntes = new Set(slots.filter((s) => s.estado === "cobrando").map((s) => s.id));
@@ -276,9 +278,17 @@ function aplicarPedidoFresco(estado, asigs, { barcos, calidadId, fecha }) {
       }
     } else if (asig.resultado === "rechazado") {
       const acumPend = acumuladoPendiente(asig.barcoId, nc);
+      const reg = {
+        barcoNombre: asig.barcoNombre, barcoId: asig.barcoId, slotId: asig.slotId,
+        posicion: asig.posicion ?? null, cupoOfrecido: parseInt(asig.cupoDisp) || 0,
+        acumuladoPendiente: acumPend,
+      };
+      rechazados.push(reg);
       if (acumPend > 0) {
         const cuenta = (nuevosRechazos[key] || 0) + 1;
+        reg.rechazosSeguidos = Math.min(cuenta, 3);
         if (cuenta >= 3) {
+          reg.acumuladoBorrado = true;
           nc = nc.map((c) =>
             c.barcoId === asig.barcoId && c.fechaFin && c.cupoAcumulado > c.cupoConsumido
               ? { ...c, cupoConsumido: c.cupoAcumulado, acumuladoBorradoPorRechazo: true }
@@ -346,7 +356,7 @@ function aplicarPedidoFresco(estado, asigs, { barcos, calidadId, fecha }) {
     if (rechazadosCobrando.length > 0) ns = recalc(ns);
   }
 
-  return { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas };
+  return { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas, rechazados };
 }
 
 /* ── CORRECCIÓN DE PEDIDOS: FOTOS Y RECÁLCULO EXACTO ─────────
@@ -1133,7 +1143,7 @@ function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial,
     if (!pedidoActivo) return;
     const retroConfirmado = esPedidoRetro(pedidoActivo.fecha, slots, historial);
     snapshot && snapshot(`Confirmar pedido — ${pedidoActivo.fecha}`);
-    const { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas } = aplicarPedidoFresco(
+    const { slots: ns, cierres: nc, rechazos: nuevosRechazos, lineas, rechazados } = aplicarPedidoFresco(
       { slots, cierres, rechazos }, pedidoActivo.asigs,
       { barcos, calidadId: calidadActiva, fecha: pedidoActivo.fecha });
 
@@ -1150,7 +1160,7 @@ function TabPedido({ slots, barcos, cierres, setCierres, setSlots, setHistorial,
     // cuente en el período que le corresponde (p. ej. cupos de cierres).
     const ahora = Date.now();
     const nuevoPedido = {
-      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas,
+      id: uid(), fecha: pedidoActivo.fecha, desc: pedidoActivo.desc, lineas, rechazados,
       ts: ahora,
       tsOrden: retroConfirmado ? new Date(pedidoActivo.fecha + "T12:00:00").getTime() : ahora,
       ...(retroConfirmado ? { registradoTarde: true } : {}),
@@ -2212,6 +2222,12 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
       correccionesFiltradas.forEach(({ pedido, c }) => corr.push([c.fecha, pedido.fecha, c.deBarco, c.aBarco, c.bolsas, c.motivo, c.autor, c.metodo]));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(corr), "Correcciones");
     }
+    if (rechazosFiltrados.length) {
+      const rech = [["Fecha pedido", "Descripción", "Barco", "Posición", "Bolsas ofrecidas", "Acumulado pendiente", "Rechazos seguidos", "Acumulado borrado"]];
+      rechazosFiltrados.forEach(({ pedido, r }) => rech.push([pedido.fecha, pedido.desc || "", r.barcoNombre, r.posicion ?? "", r.cupoOfrecido ?? "",
+        r.acumuladoPendiente || 0, r.rechazosSeguidos ?? "", r.acumuladoBorrado ? "Sí" : ""]));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
+    }
     // Hoja 2: resumen por barco
     const resumenData = [["Barco", "Total bolsas", "Nº pedidos"]];
     resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos]));
@@ -2223,6 +2239,11 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
   const correccionesFiltradas = useMemo(
     () => filtrado.flatMap((pedido) => pedido.lineas.flatMap((l) => (l.correcciones || []).map((c) => ({ pedido, c }))))
       .sort((a, b) => b.c.ts - a.c.ts),
+    [filtrado]
+  );
+
+  const rechazosFiltrados = useMemo(
+    () => filtrado.flatMap((pedido) => (pedido.rechazados || []).map((r) => ({ pedido, r }))),
     [filtrado]
   );
 
@@ -2268,13 +2289,13 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
             <Input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} />
           </div>
           <div style={{ display: "flex", gap: 6 }}>
-            {["pedidos", "barcos", "correcciones"].map((v) => (
+            {["pedidos", "barcos", "rechazos", "correcciones"].map((v) => (
               <button key={v} onClick={() => setVista(v)} style={{
                 padding: "8px 14px", borderRadius: 8, border: "none", cursor: "pointer",
                 fontSize: 12, fontWeight: 700, fontFamily: "'Barlow', sans-serif",
                 background: vista === v ? C.blue : C.navy, color: vista === v ? "#fff" : C.textMid,
               }}>
-                {v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : `Correcciones (${correccionesFiltradas.length})`}
+                {v === "pedidos" ? "Por pedido" : v === "barcos" ? "Por barco" : v === "rechazos" ? `Rechazos (${rechazosFiltrados.length})` : `Correcciones (${correccionesFiltradas.length})`}
               </button>
             ))}
           </div>
@@ -2339,10 +2360,43 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
                       </div>
                     );
                   })}
+                  {(p.rechazados || []).map((r, i) => (
+                    <div key={`r${i}`} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 12px", borderRadius: 8, background: "#1f1010", fontSize: 13 }}>
+                      <span style={{ color: C.textMid }}>{r.barcoNombre}</span>
+                      <span className="mono" style={{ color: C.red, fontWeight: 700, fontSize: 12 }}>
+                        ✗ rechaza{r.acumuladoBorrado ? " · acumulado borrado" : r.rechazosSeguidos ? ` · ${r.rechazosSeguidos}/3 con acumulado` : ""}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </Card>
             );
           })}
+        </div>
+      )}
+
+      {/* Vista de rechazos */}
+      {vista === "rechazos" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {rechazosFiltrados.length === 0 && <div style={{ textAlign: "center", padding: 40, color: C.textDim }}>Sin rechazos registrados en el periodo seleccionado</div>}
+          {rechazosFiltrados.map(({ pedido, r }, i) => (
+            <Card key={i} style={{ padding: "12px 16px", borderColor: `${C.red}60` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <strong>{r.barcoNombre}</strong>
+                  <span style={{ color: C.textDim, fontSize: 11 }}> · pedido {pedido.fecha}{pedido.desc ? ` · ${pedido.desc}` : ""}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: C.textDim }}>
+                  {r.posicion != null ? `pos. ${r.posicion} · ` : ""}{r.cupoOfrecido ? `${r.cupoOfrecido} bolsas ofrecidas` : ""}
+                </span>
+              </div>
+              {(r.acumuladoPendiente > 0) && (
+                <div style={{ fontSize: 12, color: r.acumuladoBorrado ? C.red : C.textMid, marginTop: 4 }}>
+                  Con {r.acumuladoPendiente} bolsas de acumulado pendiente · {r.acumuladoBorrado ? "3.er rechazo seguido: acumulado borrado" : `${r.rechazosSeguidos}/3 rechazos seguidos`}
+                </div>
+              )}
+            </Card>
+          ))}
         </div>
       )}
 
@@ -3170,6 +3224,8 @@ export default function App() {
     }
     setHistorial((h) => h.map((p) => (p.id !== pedidoId ? p : {
       ...p, lineas: p.lineas.map((l, i) => (i === lineaIdx ? nuevaLinea : l)),
+      // Si el barco correcto figuraba como rechazo en este pedido, deja de serlo.
+      ...(p.rechazados ? { rechazados: p.rechazados.filter((r) => r.barcoId !== barcoId) } : {}),
     })));
     if (!exacto) {
       alert("Corrección registrada en el historial. La lista NO se ha modificado: este pedido no tiene foto guardada " +

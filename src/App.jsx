@@ -271,9 +271,13 @@ function aplicarPedidoFresco(estado, asigs, { barcos, calidadId, fecha }) {
     if (asig.resultado === "aceptado") {
       const b = parseInt(asig.bolsas) || 0;
       if (b > 0) {
-        lineas.push({ barcoNombre: asig.barcoNombre, bolsas: b, barcoId: asig.barcoId, slotId: asig.slotId });
+        const acumAntes = acumuladoPendiente(asig.barcoId, nc);
         const r = processAssignment(ns, barcos, nc, asig.slotId, b, fecha);
         ns = r.newSlots; nc = r.newCierres;
+        // Parte de las bolsas que salió del acumulado de cierres (no cuenta para las vueltas).
+        const deAcum = Math.max(0, acumAntes - acumuladoPendiente(asig.barcoId, nc));
+        lineas.push({ barcoNombre: asig.barcoNombre, bolsas: b, barcoId: asig.barcoId, slotId: asig.slotId,
+          ...(deAcum > 0 ? { bolsasAcumulado: deAcum } : {}) });
         nuevosRechazos[key] = 0;
       }
     } else if (asig.resultado === "rechazado") {
@@ -2191,8 +2195,10 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
     const mapa = {};
     filtrado.forEach((p) => {
       p.lineas.forEach((l) => {
-        const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { bolsas: 0, porPedido: new Map() });
+        const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { bolsas: 0, normales: 0, barcoId: l.barcoId, porPedido: new Map() });
         d.bolsas += l.bolsas;
+        d.normales += l.bolsas - (l.bolsasAcumulado || 0);
+        if (!d.barcoId && l.barcoId) d.barcoId = l.barcoId;
         const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, bolsas: 0, tarde: !!p.registradoTarde, corregido: false };
         e.bolsas += l.bolsas;
         if ((l.correcciones || []).length) e.corregido = true;
@@ -2202,11 +2208,17 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
     return Object.entries(mapa)
       .map(([nombre, d]) => {
         const lista = [...d.porPedido.values()].sort((a, b) => (b.fecha || "").localeCompare(a.fecha || "") || b.ts - a.ts);
-        return [nombre, { bolsas: d.bolsas, pedidos: lista.length, lista }];
+        // Vueltas = bolsas normales ÷ (bateas × 300). Vale también para los de 0,5–1 batea:
+        // cobran el doble por ciclo pero saltan un turno, así que de media son bateas × 300 por vuelta.
+        const b = barcos.find((x) => x.id === d.barcoId) || barcos.find((x) => x.nombre === nombre);
+        const cupoVuelta = b && b.numBateas > 0 ? b.numBateas * 300 : 0;
+        const vueltas = cupoVuelta ? d.normales / cupoVuelta : null;
+        return [nombre, { bolsas: d.bolsas, pedidos: lista.length, lista, vueltas }];
       })
       .sort((a, b) => b[1].bolsas - a[1].bolsas);
-  }, [filtrado]);
+  }, [filtrado, barcos]);
   const [barcoAbierto, setBarcoAbierto] = useState(null);
+  const fmtVueltas = (v) => (v == null ? "—" : v.toLocaleString("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
 
   const exportarExcel = () => {
     const wb = XLSX.utils.book_new();
@@ -2229,8 +2241,8 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
     }
     // Hoja 2: resumen por barco
-    const resumenData = [["Barco", "Total bolsas", "Nº pedidos"]];
-    resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos]));
+    const resumenData = [["Barco", "Total bolsas", "Nº pedidos", "Vueltas"]];
+    resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos, d.vueltas == null ? "" : Math.round(d.vueltas * 10) / 10]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumenData), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_mejillon${sufijo}.xlsx`);
@@ -2440,7 +2452,7 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr>
-                {["Barco", "Total bolsas", "Nº pedidos", "Media/pedido"].map((h) => (
+                {["Barco", "Total bolsas", "Nº pedidos", "Media/pedido", "Vueltas"].map((h) => (
                   <th key={h} style={{ background: "#0a1520", color: C.textDim, padding: "10px 16px", textAlign: h === "Barco" ? "left" : "right",
                     fontSize: 10, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase",
                     fontFamily: "'Barlow Condensed', sans-serif", borderBottom: `1px solid ${C.border}` }}>
@@ -2451,7 +2463,7 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
             </thead>
             <tbody>
               {resumenPorBarco.length === 0 && (
-                <tr><td colSpan={4} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>
+                <tr><td colSpan={5} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>
               )}
               {resumenPorBarco.map(([nombre, d], i) => {
                 const abierto = barcoAbierto === nombre;
@@ -2465,10 +2477,12 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.bolsas}</td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round(d.bolsas / d.pedidos)}</td>
+                      <td className="mono" title="Bolsas normales (sin acumulado de cierres) ÷ (bateas × 300), en el periodo filtrado"
+                        style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{fmtVueltas(d.vueltas)}</td>
                     </tr>
                     {abierto && (
                       <tr style={{ background: C.bg, borderBottom: `1px solid ${C.border}` }}>
-                        <td colSpan={4} style={{ padding: "8px 16px 14px 34px" }}>
+                        <td colSpan={5} style={{ padding: "8px 16px 14px 34px" }}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                             {d.lista.map((e) => (
                               <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : "#0a2010", fontSize: 13 }}>

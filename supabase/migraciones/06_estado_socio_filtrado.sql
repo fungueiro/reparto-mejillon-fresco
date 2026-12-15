@@ -1,4 +1,4 @@
--- 06 · El socio solo recibe SUS datos del historial.
+-- 06 · El socio solo recibe SUS datos del historial. (Aplicada en producción.)
 --
 -- Antes cargar_estado_patron devolvía el estado completo: cualquier socio
 -- recibía en su navegador el historial (bolsas, correcciones, rechazos) de

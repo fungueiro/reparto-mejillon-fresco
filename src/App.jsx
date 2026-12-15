@@ -1033,7 +1033,9 @@ function TabLista({ fotosPedido = {}, historial = [], ...props }) {
   );
 }
 
-function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusiones, calidadActiva }) {
+/* soloLectura (vista del socio): sin acciones, sin imprimir y sin datos de cierres
+   por toxina ni acumulados de los demás barcos. */
+function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusiones, calidadActiva, soloLectura = false }) {
   const acumIds = useMemo(
     () => new Set(cierres.filter((c) => c.fechaFin && c.cupoAcumulado > c.cupoConsumido).map((c) => c.barcoId)),
     [cierres]
@@ -1071,7 +1073,8 @@ function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusi
     const hasAcum   = acumIds.has(slot.barcoId);
     const excluido  = excluidoSet.has(slot.barcoId);
     const ef        = getEfectivo(slot, cierres, barcos);
-    const bloqueado = ef <= 0 && !hasAcum && !isFull && !excluido && slot.estado !== "saltando_turno";
+    const bloqueado = !soloLectura && ef <= 0 && !hasAcum && !isFull && !excluido && slot.estado !== "saltando_turno";
+    const verCierre = !soloLectura;
     const faltan    = faltanInfo[slot.id] || { reales: 0, posibles: 0 };
 
     const rescue = bloqueado && setSlots ? () => {
@@ -1094,9 +1097,9 @@ function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusi
         <div>
           <div style={{ fontWeight: 600, color: excluido ? C.textMid : C.text }}>{b?.nombre}</div>
           <div style={{ display: "flex", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-            {isFull    && <span style={{ fontSize: 10, color: C.red,    fontWeight: 700 }}>🔒 CIERRE TOTAL</span>}
-            {isPartial && <span style={{ fontSize: 10, color: C.orange, fontWeight: 700 }}>🔒 PARCIAL ({activeCierre.bateasCerradas}/{b?.numBateas} bat.)</span>}
-            {hasAcum   && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ ACUMULADO</span>}
+            {verCierre && isFull    && <span style={{ fontSize: 10, color: C.red,    fontWeight: 700 }}>🔒 CIERRE TOTAL</span>}
+            {verCierre && isPartial && <span style={{ fontSize: 10, color: C.orange, fontWeight: 700 }}>🔒 PARCIAL ({activeCierre.bateasCerradas}/{b?.numBateas} bat.)</span>}
+            {verCierre && hasAcum   && <span style={{ fontSize: 10, color: C.accent, fontWeight: 700 }}>★ ACUMULADO</span>}
             {excluido  && <span style={{ fontSize: 10, color: C.violet, fontWeight: 700 }}>🚫 SIN PRODUCTO</span>}
             {bloqueado && (
               <span style={{ fontSize: 10, color: C.red, fontWeight: 700 }}>
@@ -1123,7 +1126,7 @@ function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusi
       cupo: (
         <div style={{ minWidth: 140 }}>
           <Bar value={slot.bolsasEntregadas} max={Math.max(ef, slot.bolsasEntregadas)}
-            color={bloqueado ? C.red : isFull ? C.red : isPartial ? C.orange : excluido ? C.violet : slot.estado === "cobrando" ? C.accent : C.blue} />
+            color={bloqueado ? C.red : verCierre && isFull ? C.red : verCierre && isPartial ? C.orange : excluido ? C.violet : slot.estado === "cobrando" ? C.accent : C.blue} />
           {slot.ajusteBolsas !== 0 && (
             <div className="mono" style={{ fontSize: 10, marginTop: 3, color: slot.ajusteBolsas > 0 ? C.green : C.red }}>
               {slot.ajusteBolsas > 0 ? "+" : ""}{slot.ajusteBolsas} ajuste
@@ -1143,12 +1146,14 @@ function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusi
           <span className="mono no-print" style={{ fontSize: 12, color: C.textDim, background: C.navy, padding: "4px 12px", borderRadius: 20, border: `1px solid ${C.border}` }}>
             {slots.length} posiciones
           </span>
+          {!soloLectura && <>
           <Btn small onClick={() => imprimirLista(slots, barcos, cierres, excluidoSet, faltanInfo, calidadNombre)} color={C.navy} outline className="no-print">
             🖨️ Imprimir
           </Btn>
           <Btn small onClick={() => descargarImagen(slots, barcos, cierres, excluidoSet, faltanInfo, calidadNombre)} color={C.green} className="no-print">
             📷 Descargar imagen
           </Btn>
+          </>}
         </div>
       </div>
       <DataTable
@@ -3008,6 +3013,7 @@ export default function App() {
   const [tab,            setTab]            = useState("lista");
   const [role,           setRole]           = useState(null);
   const [patronBarcoId,  setPatronBarcoId]  = useState(null);
+  const [vistaSocio,     setVistaSocio]     = useState("posicion"); // socio: "posicion" | "lista"
   const [exclusiones,    setExclusiones]    = useState([]);   // {id, barcoId, calidadId, fechaInicio, fechaFin}
   const [rechazos,       setRechazos]       = useState({});   // { "calidadId:barcoId": contador }
   // Fotos para corregir pedidos con recálculo exacto: { [pedidoId]: foto }. Van APARTE del
@@ -3161,6 +3167,7 @@ export default function App() {
     fotosRemotasOk.current = false;
     setRole(null);
     setPatronBarcoId(null);
+    setVistaSocio("posicion");
     setLoaded(false);
   };
 
@@ -3322,9 +3329,25 @@ export default function App() {
               }}>{c.nombre}</button>
             ))}
           </div>
-          <main style={{ maxWidth: 640, margin: "0 auto", padding: "24px 20px" }}>
-            <TabVistaBarco barcos={barcos} slots={slots} cierres={cierres} fixedBarcoId={patronBarcoId} exclusiones={exclusiones} calidadActiva={calidadActiva}
-              historial={historial} rechazos={rechazos} />
+          {/* Socio: su posición o la lista completa de la calidad (solo lectura) */}
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", padding: "14px 20px 0" }}>
+            {[["posicion", "👤 Mi Posición"], ["lista", "📋 Lista completa"]].map(([k, t]) => (
+              <button key={k} onClick={() => setVistaSocio(k)} style={{
+                padding: "6px 16px", borderRadius: 20, cursor: "pointer", fontSize: 12, fontWeight: 700,
+                border: `1px solid ${vistaSocio === k ? C.accent : C.border2}`,
+                background: vistaSocio === k ? `${C.accent}20` : "transparent",
+                color: vistaSocio === k ? C.accentL : C.textMid,
+              }}>{t}</button>
+            ))}
+          </div>
+          <main style={{ maxWidth: vistaSocio === "lista" ? 900 : 640, margin: "0 auto", padding: "24px 20px" }}>
+            {vistaSocio === "lista" ? (
+              <ListaReparto slots={slots} barcos={barcos} cierres={cierres} exclusiones={exclusiones} calidadActiva={calidadActiva}
+                calidadNombre={calidades.find((c) => c.id === calidadActiva)?.nombre ?? ""} soloLectura />
+            ) : (
+              <TabVistaBarco barcos={barcos} slots={slots} cierres={cierres} fixedBarcoId={patronBarcoId} exclusiones={exclusiones} calidadActiva={calidadActiva}
+                historial={historial} rechazos={rechazos} />
+            )}
           </main>
         </div>
       </>

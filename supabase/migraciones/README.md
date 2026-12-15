@@ -9,6 +9,7 @@ repositorio de lo que hay en la base de datos.
 | `01_accesos_por_rol.sql` | aplicada |
 | `02_cerrar_acceso_directo.sql` | **PENDIENTE** — ver instrucciones dentro |
 | `05_fotos_correcciones.sql` | aplicada — aditiva: guarda en el servidor las fotos del recálculo exacto de correcciones |
+| `06_estado_socio_filtrado.sql` | **PENDIENTE** — el socio recibe solo su barco en historial y rechazos; `guardar_estado` rechaza estados parciales |
 
 ## Por qué existe esto
 
@@ -22,4 +23,3 @@ La solución adoptada: las tablas dejan de ser accesibles desde el cliente y tod
 pasa por funciones `SECURITY DEFINER` que exigen la contraseña de un rol
 (`oficinista`, que lee y escribe; `patron`, que solo lee). Es el mismo patrón que
 ya se usaba para la contraseña de oficinista, extendido al resto.
-| `06_estado_socio_filtrado.sql` | **PENDIENTE** — el socio recibe solo su barco en historial y rechazos; `guardar_estado` rechaza estados parciales |

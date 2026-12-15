@@ -949,7 +949,84 @@ async function descargarImagen(slots, barcos, cierres, excluidoSet, faltanInfo, 
 
 
 /* ── TAB LISTA ─────────────────────────────────────────────── */
-function TabLista({ slots, barcos, cierres, calidadNombre, setSlots, exclusiones, calidadActiva }) {
+/* ── LISTA DE UN DÍA PASADO ──────────────────────────────────
+   Reconstruye la lista tal como quedó tras el último pedido confirmado con
+   fecha <= la elegida, repitiendo ese pedido desde su foto. Solo hay fotos de
+   los últimos MAX_FOTOS pedidos de cada calidad, y solo en la oficina. */
+function listaEnFecha(fotosPedido, calidadId, fecha, barcosActuales, exclusiones, historial) {
+  const fotos = fotosDeCalidad(fotosPedido, calidadId);
+  const previas = fotos.filter((f) => (f.fecha || "") <= fecha)
+    .sort((a, b) => (a.fecha || "").localeCompare(b.fecha || "") || a.ts - b.ts);
+  const f = previas[previas.length - 1];
+  if (!f) return null;
+  const barcos = f.barcos.map(([id, numBateas]) => {
+    const b = barcosActuales.find((x) => x.id === id);
+    return { ...(b || { nombre: "(barco dado de baja)" }), id, numBateas, activo: true };
+  });
+  const r = correrPedido({ slots: desdeFotoSlots(f.slots), cierres: f.cierres, rechazos: f.rechazos },
+    desdeFotoAsigs(f.asigs), barcos, calidadId, f.fecha);
+  // Exclusiones vigentes en la fecha del pedido, presentadas como "activas"
+  const excl = (exclusiones || [])
+    .filter((e) => e.calidadId === calidadId && (e.fechaInicio || "") <= f.fecha && (!e.fechaFin || e.fechaFin > f.fecha))
+    .map((e) => ({ ...e, fechaFin: null }));
+  // Pedidos del historial en el tramo (foto, fecha elegida] que no tienen foto
+  const sinFoto = (historial || []).filter((p) => p.id !== f.id && !fotosPedido[p.id] &&
+    ((p.fecha || "") > f.fecha || ((p.fecha || "") === f.fecha && (p.ts || 0) > f.ts)) && (p.fecha || "") <= fecha).length;
+  const posteriores = fotos.filter((x) => x.ts > f.ts && (x.fecha || "") < f.fecha).length;
+  return { foto: f, slots: r.slots, cierres: r.cierres, barcos, exclusiones: excl, sinFoto, registradoTardeDespues: posteriores };
+}
+
+function TabLista({ fotosPedido = {}, historial = [], ...props }) {
+  const [fechaVer, setFechaVer] = useState("");
+  const hayFotos = useMemo(() => fotosDeCalidad(fotosPedido, props.calidadActiva).length > 0, [fotosPedido, props.calidadActiva]);
+  const pasada = useMemo(
+    () => (fechaVer ? listaEnFecha(fotosPedido, props.calidadActiva, fechaVer, props.barcos, props.exclusiones, historial) : null),
+    [fechaVer, fotosPedido, props.calidadActiva, props.barcos, props.exclusiones, historial]
+  );
+  const primera = useMemo(() => {
+    const fs = fotosDeCalidad(fotosPedido, props.calidadActiva).map((f) => f.fecha).sort();
+    return fs[0] || "";
+  }, [fotosPedido, props.calidadActiva]);
+
+  const selector = hayFotos && (
+    <Card style={{ marginBottom: 16, padding: 14 }}>
+      <div className="no-print" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span style={{ fontSize: 13, color: C.textMid, fontWeight: 600 }}>📅 Ver la lista de otro día:</span>
+        <Input type="date" value={fechaVer} max={hoy()} min={primera || undefined}
+          onChange={(e) => setFechaVer(e.target.value >= hoy() ? "" : e.target.value)} style={{ width: 170 }} />
+        {fechaVer && <Btn small onClick={() => setFechaVer("")} color={C.blue}>Volver a la lista actual</Btn>}
+        <span style={{ fontSize: 11, color: C.textDim }}>Disponible desde {primera} (últimos {MAX_FOTOS} pedidos de esta calidad).</span>
+      </div>
+    </Card>
+  );
+
+  if (!fechaVer) return <>{selector}<ListaReparto {...props} /></>;
+  if (!pasada) return (
+    <>{selector}
+      <Card><div style={{ fontSize: 13, color: C.textMid }}>No hay foto guardada de ningún pedido de esta calidad en o antes del {fechaVer}. Solo se conservan los últimos {MAX_FOTOS} pedidos.</div></Card>
+    </>
+  );
+  const f = pasada.foto;
+  return (
+    <>{selector}
+      <Card style={{ marginBottom: 16, padding: 14, border: `1px solid ${C.orange}` }}>
+        <div style={{ fontSize: 13, color: C.text, fontWeight: 700 }}>
+          Lista del {fechaVer}: como quedó tras el pedido del {f.fecha}{f.fecha !== fechaVer ? " (último pedido hasta esa fecha)" : ""}. Solo lectura.
+        </div>
+        <div style={{ fontSize: 11, color: C.textDim, marginTop: 4, lineHeight: 1.5 }}>
+          No incluye cambios hechos a mano después de ese pedido (altas, bajas, cambios de bateas, cierres o reordenaciones).
+          {pasada.sinFoto > 0 && <span style={{ color: C.red }}> ⚠ Hay {pasada.sinFoto} pedido(s) en ese tramo sin foto guardada: la lista puede no ser exacta.</span>}
+          {pasada.registradoTardeDespues > 0 && <span style={{ color: C.orange }}> ⚠ Después de ese pedido se registraron tarde {pasada.registradoTardeDespues} pedido(s) con fecha anterior; no están reflejados en esta lista.</span>}
+        </div>
+      </Card>
+      <ListaReparto {...props} slots={pasada.slots} cierres={pasada.cierres} barcos={pasada.barcos}
+        exclusiones={pasada.exclusiones} setSlots={null}
+        calidadNombre={`${props.calidadNombre || ""} (lista del ${fechaVer})`.trim()} />
+    </>
+  );
+}
+
+function ListaReparto({ slots, barcos, cierres, calidadNombre, setSlots, exclusiones, calidadActiva }) {
   const acumIds = useMemo(
     () => new Set(cierres.filter((c) => c.fechaFin && c.cupoAcumulado > c.cupoConsumido).map((c) => c.barcoId)),
     [cierres]
@@ -3351,7 +3428,7 @@ export default function App() {
         </nav>
 
         <main style={{ maxWidth: 960, margin: "0 auto", padding: "28px 24px" }}>
-          {tab === "lista"     && <TabLista      slots={slots} barcos={barcos} cierres={cierres} calidadNombre={calidadNombre} setSlots={setSlots} exclusiones={exclusiones} calidadActiva={calidadActiva} />}
+          {tab === "lista"     && <TabLista      slots={slots} barcos={barcos} cierres={cierres} calidadNombre={calidadNombre} setSlots={setSlots} exclusiones={exclusiones} calidadActiva={calidadActiva} fotosPedido={fotosPedido} historial={historial} />}
           {tab === "pedido"    && <TabPedido     slots={slots} barcos={barcos} cierres={cierres} setCierres={setCierres} setSlots={setSlots} setHistorial={setHistorial} historial={historial} pedidoActivo={pedidoActivo} setPedidoActivo={setPedidoActivo} calidadNombre={calidadNombre} exclusiones={exclusiones} setExclusiones={setExclusiones} rechazos={rechazos} setRechazos={setRechazos} calidadActiva={calidadActiva} snapshot={snapshot}  registrarFoto={registrarFoto} />}
           {tab === "barcos"    && <TabBarcos     barcos={barcos} slots={slots} cierres={cierres} listas={listas} calidades={calidades} calidadNombre={calidadNombre} setBarcos={setBarcos} setSlots={setSlots} setSlotsTodas={setSlotsTodas} setCierres={setCierres} snapshot={snapshot} />}
           {tab === "cierres"   && <TabCierres    barcos={barcos} cierres={cierres} setCierres={setCierres} historial={historial} snapshot={snapshot} />}

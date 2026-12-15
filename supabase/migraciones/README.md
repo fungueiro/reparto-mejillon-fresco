@@ -22,3 +22,4 @@ La solución adoptada: las tablas dejan de ser accesibles desde el cliente y tod
 pasa por funciones `SECURITY DEFINER` que exigen la contraseña de un rol
 (`oficinista`, que lee y escribe; `patron`, que solo lee). Es el mismo patrón que
 ya se usaba para la contraseña de oficinista, extendido al resto.
+| `06_estado_socio_filtrado.sql` | **PENDIENTE** — el socio recibe solo su barco en historial y rechazos; `guardar_estado` rechaza estados parciales |

@@ -2,8 +2,15 @@ import { useState, useMemo, useEffect, useRef, Fragment } from "react";
 import * as XLSX from "xlsx";
 import {
   cargarEstadoRemoto, guardarEstadoRemoto, cargarFotosRemoto, guardarFotosRemoto, iniciarSesion, cerrarSesion, cambiarPass,
-  listarBarcos, entrarPatron, cambiarPinBarco, contarBarcosSinPin,
+  listarBarcos, entrarPatron, cambiarPinBarco, contarBarcosSinPin, rolActual,
 } from "./supabaseClient";
+
+/* Caché local por rol. El socio recibe un estado PARCIAL (solo su barco en el
+   historial y en los rechazos, marcado con _soloBarco): nunca debe pisar la
+   caché de la oficina ni llegar a guardarse en el servidor. */
+const CACHE_OFICINA = "mejillon-state";
+const CACHE_SOCIO   = "mejillon-state-socio";
+const claveCache = () => (rolActual() === "patron" ? CACHE_SOCIO : CACHE_OFICINA);
 
 const GlobalStyles = () => (
   <style>{`
@@ -3077,11 +3084,15 @@ export default function App() {
 
   /* ── PERSISTENCIA (Supabase + caché local) ── */
   const aplicandoRemoto = useRef(false);   // evita re-guardar lo que acabamos de recibir
+  const estadoParcial  = useRef(false);   // true si lo cargado es el estado filtrado de un socio
   const [estadoRed, setEstadoRed] = useState("conectando"); // conectando | online | offline
 
   // Aplica un objeto de estado (venga de Supabase o de la caché local) al React state
   const aplicarEstado = (s) => {
     if (!s) return;
+    // Un estado parcial de socio nunca se aplica en la oficina (se perderían datos al guardar).
+    if (s._soloBarco && rolActual() !== "patron") return;
+    estadoParcial.current = !!s._soloBarco;
     aplicandoRemoto.current = true;
     if (s.barcos)        setBarcos(s.barcos);
     if (s.cierres)       setCierres(s.cierres);
@@ -3100,7 +3111,9 @@ export default function App() {
   const descargarEstado = async () => {
     // 1) caché local del propio dispositivo, para pintar algo de inmediato
     try {
-      const raw = localStorage.getItem("mejillon-state");
+      // El socio borra la caché completa que pudieran haber dejado versiones anteriores.
+      if (rolActual() === "patron") localStorage.removeItem(CACHE_OFICINA);
+      const raw = localStorage.getItem(claveCache());
       if (raw) aplicarEstado(JSON.parse(raw));
     } catch (_) {}
     // 2) estado remoto (autoritativo)
@@ -3181,9 +3194,10 @@ export default function App() {
   // Guardado: el oficinista escribe en Supabase; todos guardan caché local
   useEffect(() => {
     if (!loaded || aplicandoRemoto.current) return;
-    const estado = { barcos, cierres, calidades, listas, calidadActiva, exclusiones, rechazos };
-    try { localStorage.setItem("mejillon-state", JSON.stringify(estado)); } catch (_) {}
-    if (role === "oficinista") {
+    const estado = { barcos, cierres, calidades, listas, calidadActiva, exclusiones, rechazos,
+      ...(estadoParcial.current ? { _soloBarco: true } : {}) };
+    try { localStorage.setItem(claveCache(), JSON.stringify(estado)); } catch (_) {}
+    if (role === "oficinista" && !estadoParcial.current) {
       guardarEstadoRemoto(estado).then((ok) => setEstadoRed(ok ? "online" : "offline"));
     }
   }, [barcos, cierres, calidades, listas, calidadActiva, exclusiones, rechazos, loaded, role]);

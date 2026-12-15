@@ -2606,7 +2606,7 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
 
 /* ── TAB VISTA BARCO ───────────────────────────────────────── */
 // CAMBIO 4: bolsas que tienen que salir antes de que toque
-function TabVistaBarco({ barcos, slots, cierres, fixedBarcoId, exclusiones, calidadActiva }) {
+function TabVistaBarco({ barcos, slots, cierres, fixedBarcoId, exclusiones, calidadActiva, historial = [], rechazos = {} }) {
   const [bid, setBid] = useState(fixedBarcoId || "");
   const barco      = barcos.find((b) => b.id === bid);
   const bSlots     = slots.filter((s) => s.barcoId === bid);
@@ -2745,7 +2745,46 @@ function TabVistaBarco({ barcos, slots, cierres, fixedBarcoId, exclusiones, cali
           })}
         </div>
       )}
+      {barco && <MisRechazos historial={historial} barcoId={bid} cuenta={rechazos[`${calidadActiva}:${bid}`] || 0}
+        conAcumulado={acumuladoPendiente(bid, cierres) > 0} />}
     </div>
+  );
+}
+
+// Rechazos de ESTE barco en la calidad activa (registro permanente del historial).
+function MisRechazos({ historial, barcoId, cuenta, conAcumulado }) {
+  const mios = historial.flatMap((p) => (p.rechazados || [])
+    .filter((r) => r.barcoId === barcoId).map((r) => ({ p, r })));
+  return (
+    <Card style={{ marginTop: 20 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+        <span className="cond" style={{ fontSize: 18, fontWeight: 700, color: C.text }}>✗ Mis rechazos</span>
+        <span className="mono" style={{ fontSize: 13, fontWeight: 700, color: mios.length ? C.red : C.textDim }}>{mios.length}</span>
+      </div>
+      {conAcumulado && (
+        <div style={{ fontSize: 12, color: cuenta ? C.red : C.textMid, marginBottom: 10 }}>
+          Tienes acumulado pendiente: llevas <strong className="mono">{cuenta}/3</strong> rechazos seguidos. Al 3.º se pierde el acumulado.
+        </div>
+      )}
+      {mios.length === 0
+        ? <div style={{ fontSize: 13, color: C.textDim }}>Sin rechazos registrados en esta calidad.</div>
+        : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {mios.map(({ p, r }, i) => (
+              <div key={i} style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: "#1f1010", fontSize: 13 }}>
+                <span style={{ color: C.text }}>
+                  <span className="mono" style={{ fontWeight: 700 }}>{p.fecha}</span>
+                  {p.desc && <span style={{ marginLeft: 10, color: C.textMid }}>{p.desc}</span>}
+                </span>
+                <span className="mono" style={{ fontSize: 12, color: C.red, fontWeight: 700 }}>
+                  {r.cupoOfrecido ? `${r.cupoOfrecido} bolsas ofrecidas` : "rechazado"}
+                  {r.acumuladoBorrado ? " · acumulado borrado" : r.rechazosSeguidos ? ` · ${r.rechazosSeguidos}/3` : ""}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+    </Card>
   );
 }
 
@@ -3270,7 +3309,8 @@ export default function App() {
             ))}
           </div>
           <main style={{ maxWidth: 640, margin: "0 auto", padding: "24px 20px" }}>
-            <TabVistaBarco barcos={barcos} slots={slots} cierres={cierres} fixedBarcoId={patronBarcoId} exclusiones={exclusiones} calidadActiva={calidadActiva} />
+            <TabVistaBarco barcos={barcos} slots={slots} cierres={cierres} fixedBarcoId={patronBarcoId} exclusiones={exclusiones} calidadActiva={calidadActiva}
+              historial={historial} rechazos={rechazos} />
           </main>
         </div>
       </>

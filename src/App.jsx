@@ -2272,13 +2272,23 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
     const mapa = {};
     filtrado.forEach((p) => {
       p.lineas.forEach((l) => {
-        const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { bolsas: 0, normales: 0, barcoId: l.barcoId, porPedido: new Map() });
+        const d = mapa[l.barcoNombre] || (mapa[l.barcoNombre] = { bolsas: 0, normales: 0, rechazos: 0, barcoId: l.barcoId, porPedido: new Map() });
         d.bolsas += l.bolsas;
         d.normales += l.bolsas - (l.bolsasAcumulado || 0);
         if (!d.barcoId && l.barcoId) d.barcoId = l.barcoId;
         const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, bolsas: 0, tarde: !!p.registradoTarde, corregido: false };
         e.bolsas += l.bolsas;
         if ((l.correcciones || []).length) e.corregido = true;
+        d.porPedido.set(p.id, e);
+      });
+      // Rechazos del socio en este pedido (registro permanente, ver aplicarPedidoFresco).
+      (p.rechazados || []).forEach((r) => {
+        const d = mapa[r.barcoNombre] || (mapa[r.barcoNombre] = { bolsas: 0, normales: 0, rechazos: 0, barcoId: r.barcoId, porPedido: new Map() });
+        d.rechazos += 1;
+        if (!d.barcoId && r.barcoId) d.barcoId = r.barcoId;
+        const e = d.porPedido.get(p.id) || { id: p.id, fecha: p.fecha, desc: p.desc, ts: p.ts || 0, bolsas: 0, tarde: !!p.registradoTarde, corregido: false };
+        e.rechazos = (e.rechazos || 0) + 1;
+        if (r.acumuladoBorrado) e.acumuladoBorrado = true;
         d.porPedido.set(p.id, e);
       });
     });
@@ -2290,7 +2300,9 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
         const b = barcos.find((x) => x.id === d.barcoId) || barcos.find((x) => x.nombre === nombre);
         const cupoVuelta = b && b.numBateas > 0 ? b.numBateas * 300 : 0;
         const vueltas = cupoVuelta ? d.normales / cupoVuelta : null;
-        return [nombre, { bolsas: d.bolsas, pedidos: lista.length, lista, vueltas }];
+        // Nº pedidos = pedidos en los que sirvió; los que solo rechazó van aparte, en Rechazos.
+        const pedidos = lista.filter((e) => e.bolsas > 0).length;
+        return [nombre, { bolsas: d.bolsas, pedidos, lista, vueltas, rechazos: d.rechazos }];
       })
       .sort((a, b) => b[1].bolsas - a[1].bolsas);
   }, [filtrado, barcos]);
@@ -2318,8 +2330,8 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rech), "Rechazos");
     }
     // Hoja 2: resumen por barco
-    const resumenData = [["Barco", "Total bolsas", "Nº pedidos", "Vueltas"]];
-    resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos, d.vueltas == null ? "" : Math.round(d.vueltas * 10) / 10]));
+    const resumenData = [["Barco", "Total bolsas", "Nº pedidos", "Vueltas", "Rechazos"]];
+    resumenPorBarco.forEach(([nombre, d]) => resumenData.push([nombre, d.bolsas, d.pedidos, d.vueltas == null ? "" : Math.round(d.vueltas * 10) / 10, d.rechazos]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumenData), "Por barco");
     const sufijo = desde || hasta ? `_${desde || "inicio"}_${hasta || "hoy"}` : "";
     XLSX.writeFile(wb, `reparto_mejillon${sufijo}.xlsx`);
@@ -2529,7 +2541,7 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr>
-                {["Barco", "Total bolsas", "Nº pedidos", "Media/pedido", "Vueltas"].map((h) => (
+                {["Barco", "Total bolsas", "Nº pedidos", "Media/pedido", "Vueltas", "Rechazos"].map((h) => (
                   <th key={h} style={{ background: "#0a1520", color: C.textDim, padding: "10px 16px", textAlign: h === "Barco" ? "left" : "right",
                     fontSize: 10, fontWeight: 700, letterSpacing: "0.1em", textTransform: "uppercase",
                     fontFamily: "'Barlow Condensed', sans-serif", borderBottom: `1px solid ${C.border}` }}>
@@ -2540,7 +2552,7 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
             </thead>
             <tbody>
               {resumenPorBarco.length === 0 && (
-                <tr><td colSpan={5} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>
+                <tr><td colSpan={6} style={{ padding: 40, textAlign: "center", color: C.textDim }}>Sin datos</td></tr>
               )}
               {resumenPorBarco.map(([nombre, d], i) => {
                 const abierto = barcoAbierto === nombre;
@@ -2553,23 +2565,28 @@ function TabHistorial({ historial, calidadNombre, setHistorial, snapshot, barcos
                       </td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{d.bolsas}</td>
                       <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textMid }}>{d.pedidos}</td>
-                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{Math.round(d.bolsas / d.pedidos)}</td>
+                      <td className="mono" style={{ padding: "10px 16px", textAlign: "right", color: C.textDim }}>{d.pedidos ? Math.round(d.bolsas / d.pedidos) : "—"}</td>
                       <td className="mono" title="Bolsas normales (sin acumulado de cierres) ÷ (bateas × 300), en el periodo filtrado"
                         style={{ padding: "10px 16px", textAlign: "right", color: C.accent, fontWeight: 700 }}>{fmtVueltas(d.vueltas)}</td>
+                      <td className="mono" title="Pedidos rechazados por el socio en el periodo filtrado (solo los marcados ✗)"
+                        style={{ padding: "10px 16px", textAlign: "right", color: d.rechazos ? C.red : C.textDim, fontWeight: d.rechazos ? 700 : 400 }}>{d.rechazos}</td>
                     </tr>
                     {abierto && (
                       <tr style={{ background: C.bg, borderBottom: `1px solid ${C.border}` }}>
-                        <td colSpan={5} style={{ padding: "8px 16px 14px 34px" }}>
+                        <td colSpan={6} style={{ padding: "8px 16px 14px 34px" }}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                             {d.lista.map((e) => (
-                              <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : "#0a2010", fontSize: 13 }}>
+                              <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", padding: "6px 12px", borderRadius: 8, background: e.corregido ? "#201505" : e.bolsas === 0 ? "#1f1010" : "#0a2010", fontSize: 13 }}>
                                 <span style={{ color: C.text }}>
                                   <span className="mono" style={{ fontWeight: 700 }}>{e.fecha}</span>
                                   {e.desc && <span style={{ marginLeft: 10, color: C.textMid }}>{e.desc}</span>}
                                   {e.tarde && <span style={{ marginLeft: 8, fontSize: 10, color: C.accentL }} title="Registrado después del día del pedido">⏱</span>}
                                   {e.corregido && <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: C.orange }} title="Este pedido tiene una corrección">✎</span>}
                                 </span>
-                                <span className="mono" style={{ color: C.green, fontWeight: 700 }}>{e.bolsas} bolsas</span>
+                                <span className="mono" style={{ display: "flex", gap: 10 }}>
+                                  {e.bolsas > 0 && <span style={{ color: C.green, fontWeight: 700 }}>{e.bolsas} bolsas</span>}
+                                  {e.rechazos > 0 && <span style={{ color: C.red, fontWeight: 700 }}>✗ rechaza{e.acumuladoBorrado ? " · acumulado borrado" : ""}</span>}
+                                </span>
                               </div>
                             ))}
                           </div>
